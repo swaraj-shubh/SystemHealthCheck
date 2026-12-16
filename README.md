@@ -7,6 +7,7 @@
 - **Dashboard and live monitor:** CPU, per-core load and frequency, RAM, swap, temperatures, fans, GPU, disk I/O, network, battery and processes, read directly from `/proc` and `/sys`.
 - **Health score:** every finding shows the value it used, the rule applied, its severity and the reason.
 - **Quick Scan / Full Diagnostic:** runs the hardware, SMART/NVMe, sensors, battery, boot, kernel log, PCI, USB and network checks, with one password prompt per scan.
+- **Storage Manager:** see what uses your disk (folders, largest files, file types), move things to the Trash, and clean the Trash, caches, APT cache and old journal logs.
 - **Ports:** lists every open TCP/UDP port with its process and service. You can stop the process, or stop or disable the service, after confirming.
 - **Command Center:** about 80 allowlisted commands, each with its exact command line, a raw output view, search, copy and save.
 - **Benchmarks and stress tests:** `sysbench` and `stress-ng`, with live temperatures and an automatic emergency stop.
@@ -22,11 +23,11 @@ Rust · GTK4 · libadwaita · Cairo/Pango (charts and PDF) · SQLite (rusqlite) 
 
 > ### 📦 [**Download the latest .deb from Releases**](https://github.com/swaraj-shubh/SystemHealthCheck/releases/latest)
 
-**Version 1 (v0.1.0), direct download:** [systemhealthcheck_0.1.0_amd64.deb](https://github.com/swaraj-shubh/SystemHealthCheck/releases/download/v0.1.0/systemhealthcheck_0.1.0_amd64.deb)
+**Version 2 (v0.2.0), direct download:** [systemhealthcheck_0.2.0_amd64.deb](https://github.com/swaraj-shubh/SystemHealthCheck/releases/download/v0.2.0/systemhealthcheck_0.2.0_amd64.deb)
 
 ```sh
-wget https://github.com/swaraj-shubh/SystemHealthCheck/releases/download/v0.1.0/systemhealthcheck_0.1.0_amd64.deb
-sudo apt install ./systemhealthcheck_0.1.0_amd64.deb
+wget https://github.com/swaraj-shubh/SystemHealthCheck/releases/download/v0.2.0/systemhealthcheck_0.2.0_amd64.deb
+sudo apt install ./systemhealthcheck_0.2.0_amd64.deb
 SystemHealthCheck
 ```
 
