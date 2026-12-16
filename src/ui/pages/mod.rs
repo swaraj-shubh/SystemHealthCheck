@@ -11,6 +11,7 @@ pub mod hardware;
 pub mod history;
 pub mod kernel;
 pub mod live;
+pub mod manager;
 pub mod memory;
 pub mod network;
 pub mod overview;

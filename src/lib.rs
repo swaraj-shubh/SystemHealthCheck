@@ -12,4 +12,5 @@ pub mod privacy;
 pub mod reports;
 pub mod scoring;
 pub mod settings;
+pub mod storage_manager;
 pub mod util;
