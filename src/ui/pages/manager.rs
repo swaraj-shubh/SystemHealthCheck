@@ -6,7 +6,7 @@ use crate::ui::state::{AppState, Event};
 use crate::ui::widgets::{self, hbox, label, set_usage, usage_bar, vbox, Page};
 use adw::prelude::*;
 use gtk::{gio, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,9 +14,11 @@ use std::sync::Arc;
 use systemhealthcheck::diagnostics::registry;
 use systemhealthcheck::diagnostics::runner::{Params, RunControl};
 use systemhealthcheck::storage_manager::{self as sm, Analysis, Entry};
-use systemhealthcheck::util::fmt_bytes;
+use systemhealthcheck::util::{fmt_bytes, fmt_time};
 
 type ScanFn = Rc<dyn Fn(PathBuf)>;
+/// Finished scans, oldest first. Browsing inside one of them is instant.
+type Cache = Rc<RefCell<Vec<sm::Tree>>>;
 
 async fn ask(state: &Rc<AppState>, title: &str, body: &str, action: &str) -> bool {
     let d = adw::AlertDialog::new(Some(title), Some(body));
@@ -50,20 +52,24 @@ fn list() -> gtk::ListBox {
     l
 }
 
-/// Trash button: confirm, move to the desktop trash (recoverable), then rescan.
-fn trash_button(state: &Rc<AppState>, e: &Entry, rescan: &ScanFn, cur: &Rc<RefCell<PathBuf>>) -> gtk::Button {
+/// Trash button: confirm, move to the desktop trash (recoverable), then redraw.
+fn trash_button(state: &Rc<AppState>, e: &Entry, rescan: &ScanFn, cur: &Rc<RefCell<PathBuf>>, cache: &Cache) -> gtk::Button {
     let b = widgets::icon_button("user-trash-symbolic", "Move to Trash");
     b.set_valign(gtk::Align::Center);
     let (st, path, rescan, cur, size) = (state.clone(), e.path.clone(), rescan.clone(), cur.clone(), e.size);
+    let cache = cache.clone();
     b.connect_clicked(move |_| {
-        let (st, path, rescan, cur) = (st.clone(), path.clone(), rescan.clone(), cur.clone());
+        let (st, path, rescan, cur, cache) = (st.clone(), path.clone(), rescan.clone(), cur.clone(), cache.clone());
         glib::spawn_future_local(async move {
             let body = format!("{}\n\nIt frees about {} once the Trash is emptied. You can restore it from the Trash until then.", path.display(), fmt_bytes(size));
             if !ask(&st, "Move to Trash?", &body, "Move to Trash").await {
                 return;
             }
             match gio::File::for_path(&path).trash(None::<&gio::Cancellable>) {
-                Ok(()) => st.toast(&format!("Moved {} to Trash", name_of(&path))),
+                Ok(()) => {
+                    cache.borrow_mut().iter_mut().for_each(|t| t.remove(&path));
+                    st.toast(&format!("Moved {} to Trash", name_of(&path)));
+                }
                 Err(e) => st.toast(&format!("Could not trash {}: {e}", name_of(&path))),
             }
             let c = cur.borrow().clone();
@@ -107,12 +113,17 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
 
     // ---- Analyze ----
     ov.append(&widgets::section("Analyze"));
-    ov.append(&label("Pick a folder and scan it. Click a folder to drill down. Scans stay on one filesystem and never follow symlinks.", &["dim-label"]));
+    ov.append(&label("Pick a folder and scan it. Click a folder to drill down. Folders already scanned open instantly; press Rescan for fresh numbers. Scans stay on one filesystem and never follow symlinks.", &["dim-label"]));
     let cur = Rc::new(RefCell::new(PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))));
     let bar = hbox(6);
     let path_lbl = label(&cur.borrow().display().to_string(), &["mono"]);
     path_lbl.set_hexpand(true);
     path_lbl.set_selectable(true);
+    let back = widgets::icon_button("go-previous-symbolic", "Back");
+    let forward = widgets::icon_button("go-next-symbolic", "Forward");
+    back.set_sensitive(false);
+    forward.set_sensitive(false);
+    let history = Rc::new(RefCell::new(sm::History::default()));
     let up = widgets::icon_button("go-up-symbolic", "Parent folder");
     let home = gtk::Button::with_label("Home");
     let root = gtk::Button::with_label("/");
@@ -122,7 +133,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
     stop.set_sensitive(false);
     let spin = adw::Spinner::new();
     spin.set_visible(false);
-    for w in [up.upcast_ref::<gtk::Widget>(), home.upcast_ref(), root.upcast_ref(), choose.upcast_ref(), scan_btn.upcast_ref(), stop.upcast_ref(), spin.upcast_ref()] {
+    for w in [back.upcast_ref::<gtk::Widget>(), forward.upcast_ref(), up.upcast_ref(), home.upcast_ref(), root.upcast_ref(), choose.upcast_ref(), scan_btn.upcast_ref(), stop.upcast_ref(), spin.upcast_ref()] {
         bar.append(w);
     }
     ov.append(&path_lbl);
@@ -152,17 +163,21 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
         })
     };
 
+    let cache: Cache = Rc::default();
+    let fresh = Rc::new(Cell::new(false));
+
     let render = {
-        let (st, cur, rescan) = (state.clone(), cur.clone(), rescan.clone());
+        let (st, cur, rescan, cache) = (state.clone(), cur.clone(), rescan.clone(), cache.clone());
         let (kinds_box, children_list, files_list, status) = (kinds_box.clone(), children_list.clone(), files_list.clone(), status.clone());
         move |a: &Analysis| {
             widgets::clear(&kinds_box);
             children_list.remove_all();
             files_list.remove_all();
             status.set_text(&format!(
-                "{} in {} files{}{}",
+                "{} in {} files · scanned {}{}{}",
                 fmt_bytes(a.total),
                 a.files,
+                fmt_time(a.scanned_at),
                 if a.unreadable > 0 { format!(" · {} items unreadable (permissions)", a.unreadable) } else { String::new() },
                 if a.cancelled { " · stopped, partial result" } else { "" }
             ));
@@ -190,7 +205,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
                 b.set_size_request(120, -1);
                 set_usage(&b, e.size as f64 / total * 100.0);
                 r.add_suffix(&b);
-                r.add_suffix(&trash_button(&st, e, &rescan, &cur));
+                r.add_suffix(&trash_button(&st, e, &rescan, &cur, &cache));
                 if e.is_dir {
                     r.set_activatable(true);
                     let (p, rs) = (e.path.clone(), rescan.clone());
@@ -209,7 +224,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
                 let pp = e.path.parent().map(Path::to_path_buf).unwrap_or_default();
                 open.connect_clicked(move |_| widgets::open_path(&pp));
                 r.add_suffix(&open);
-                r.add_suffix(&trash_button(&st, e, &rescan, &cur));
+                r.add_suffix(&trash_button(&st, e, &rescan, &cur, &cache));
                 files_list.append(&r);
             }
         }
@@ -218,6 +233,8 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
 
     let scan: ScanFn = {
         let (cur, active, path_lbl, status, stop, spin, render) = (cur.clone(), active.clone(), path_lbl.clone(), status.clone(), stop.clone(), spin.clone(), render.clone());
+        let (history, back, forward) = (history.clone(), back.clone(), forward.clone());
+        let (cache, fresh, scan_btn) = (cache.clone(), fresh.clone(), scan_btn.clone());
         Rc::new(move |p: PathBuf| {
             if let Some(old) = active.borrow().as_ref() {
                 old.store(true, Ordering::Relaxed);
@@ -225,22 +242,45 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
             let flag = Arc::new(AtomicBool::new(false));
             *active.borrow_mut() = Some(flag.clone());
             path_lbl.set_text(&p.display().to_string());
+            // Back/forward set `cur` before calling, so they are not recorded again.
+            let old = cur.borrow().clone();
+            if old != p {
+                history.borrow_mut().visit(old);
+            }
+            back.set_sensitive(history.borrow().can_back());
+            forward.set_sensitive(history.borrow().can_forward());
             *cur.borrow_mut() = p.clone();
-            status.set_text("Scanning…");
-            stop.set_sensitive(true);
-            spin.set_visible(true);
-            let (tx, rx) = async_channel::bounded::<Analysis>(1);
-            let f2 = flag.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(sm::analyze(&p, &f2));
-            });
-            let (active, stop, spin, render) = (active.clone(), stop.clone(), spin.clone(), render.clone());
+            let (tx, rx) = async_channel::bounded::<(Option<sm::Tree>, Analysis)>(1);
+            // Newest scan first, so a rescanned subfolder wins over its parent.
+            let hit = if fresh.replace(false) { None } else { cache.borrow().iter().rev().find_map(|t| t.analysis(&p)) };
+            if let Some(a) = hit {
+                // Delivered through the channel so rows are not rebuilt inside their own click handler.
+                let _ = tx.send_blocking((None, a));
+            } else {
+                status.set_text("Scanning…");
+                stop.set_sensitive(true);
+                spin.set_visible(true);
+                let f2 = flag.clone();
+                std::thread::spawn(move || {
+                    let tree = sm::Tree::scan(&p, &f2);
+                    let a = tree.analysis(&p).unwrap_or_default();
+                    let _ = tx.send_blocking((Some(tree), a));
+                });
+            }
+            let (active, stop, spin, render, cache, scan_btn) = (active.clone(), stop.clone(), spin.clone(), render.clone(), cache.clone(), scan_btn.clone());
             glib::spawn_future_local(async move {
-                let Ok(a) = rx.recv().await else { return };
+                let Ok((tree, a)) = rx.recv().await else { return };
                 // Ignore results of scans that were superseded.
                 let current = active.borrow().as_ref().is_some_and(|c| Arc::ptr_eq(c, &flag));
                 if current {
+                    // Stopped scans are shown but never cached.
+                    if let Some(t) = tree.filter(|_| !a.cancelled) {
+                        let mut c = cache.borrow_mut();
+                        c.retain(|old| !old.root().starts_with(t.root()));
+                        c.push(t);
+                    }
                     render(&a);
+                    scan_btn.set_label("Rescan");
                     stop.set_sensitive(false);
                     spin.set_visible(false);
                 }
@@ -252,6 +292,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
     let s = scan.clone();
     let c = cur.clone();
     scan_btn.connect_clicked(move |_| {
+        fresh.set(true);
         let p = c.borrow().clone();
         s(p);
     });
@@ -259,6 +300,17 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
     home.connect_clicked(move |_| s(PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))));
     let s = scan.clone();
     root.connect_clicked(move |_| s(PathBuf::from("/")));
+    for (button, is_back) in [(&back, true), (&forward, false)] {
+        let (s, c, h) = (scan.clone(), cur.clone(), history.clone());
+        button.connect_clicked(move |_| {
+            let here = c.borrow().clone();
+            let target = if is_back { h.borrow_mut().back(here) } else { h.borrow_mut().forward(here) };
+            if let Some(p) = target {
+                *c.borrow_mut() = p.clone();
+                s(p);
+            }
+        });
+    }
     let (s, c) = (scan.clone(), cur.clone());
     up.connect_clicked(move |_| {
         let parent = c.borrow().parent().map(Path::to_path_buf);
@@ -349,7 +401,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
             status2.set_text("Nothing selected.");
             return;
         }
-        let (st, targets, status, measure) = (st.clone(), targets2.clone(), status2.clone(), do_measure.clone());
+        let (st, targets, status, measure, cache) = (st.clone(), targets2.clone(), status2.clone(), do_measure.clone(), cache.clone());
         glib::spawn_future_local(async move {
             let names = picked.iter().map(|i| format!("• {}", targets[*i].name)).collect::<Vec<_>>().join("\n");
             let native: Vec<PathBuf> = picked.iter().flat_map(|i| targets[*i].dirs.clone()).collect();
@@ -375,6 +427,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::Widget {
                 });
                 let _ = rx.recv().await;
             }
+            cache.borrow_mut().clear(); // cleaned folders changed on disk
             measure();
         });
     });
