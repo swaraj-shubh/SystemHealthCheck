@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +75,8 @@ pub struct Analysis {
     /// Some entries could not be read (permissions).
     pub unreadable: u64,
     pub cancelled: bool,
+    /// Unix time of the scan these numbers come from.
+    pub scanned_at: i64,
 }
 
 /// Disk space actually used (allocated blocks), like `du`.
@@ -81,86 +84,161 @@ fn on_disk(m: &std::fs::Metadata) -> u64 {
     m.blocks() * 512
 }
 
-struct Walk<'a> {
-    dev: u64,
-    cancel: &'a AtomicBool,
-    top: BinaryHeap<Reverse<(u64, PathBuf)>>,
-    kinds: BTreeMap<Kind, u64>,
-    files: u64,
-    unreadable: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Dir,
+    File,
+    /// Symlink, other filesystem or unreadable: listed, never counted or entered.
+    Skipped,
 }
 
-impl Walk<'_> {
-    fn file(&mut self, path: PathBuf, size: u64) {
-        self.files += 1;
-        *self.kinds.entry(classify(&path)).or_default() += size;
-        if self.top.len() < TOP_FILES {
-            self.top.push(Reverse((size, path)));
-        } else if self.top.peek().is_some_and(|Reverse((min, _))| size > *min) {
-            self.top.pop();
-            self.top.push(Reverse((size, path)));
+#[derive(Debug)]
+struct Node {
+    name: OsString,
+    /// Own blocks plus everything below.
+    size: u64,
+    kind: NodeKind,
+    unreadable: bool,
+    children: Vec<Node>,
+}
+
+fn walk(path: &Path, name: OsString, dev: u64, cancel: &AtomicBool) -> Node {
+    let mut n = Node { name, size: 0, kind: NodeKind::Skipped, unreadable: false, children: Vec::new() };
+    if cancel.load(Ordering::Relaxed) {
+        return n;
+    }
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        n.unreadable = true;
+        return n;
+    };
+    if m.file_type().is_symlink() || (m.is_dir() && m.dev() != dev) {
+        return n;
+    }
+    n.size = on_disk(&m);
+    if !m.is_dir() {
+        n.kind = NodeKind::File;
+        return n;
+    }
+    n.kind = NodeKind::Dir;
+    read_children(&mut n, path, dev, cancel);
+    n
+}
+
+fn read_children(n: &mut Node, path: &Path, dev: u64, cancel: &AtomicBool) {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        n.unreadable = true;
+        return;
+    };
+    for e in rd.flatten() {
+        let c = walk(&e.path(), e.file_name(), dev, cancel);
+        n.size += c.size;
+        n.children.push(c);
+    }
+}
+
+/// One finished scan, kept in memory so that browsing below its root needs no
+/// further disk access.
+// ponytail: holds a node per file, so memory grows with the file count; store
+// only directories plus their largest files if that ever gets too big.
+#[derive(Debug)]
+pub struct Tree {
+    root: PathBuf,
+    node: Node,
+    scanned_at: i64,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct Summary {
+    files: u64,
+    unreadable: u64,
+    kinds: BTreeMap<Kind, u64>,
+    top: BinaryHeap<Reverse<(u64, PathBuf)>>,
+}
+
+impl Summary {
+    /// `path` is the location of `n`; it is reused as a buffer while descending.
+    fn add(&mut self, n: &Node, path: &mut PathBuf) {
+        self.unreadable += u64::from(n.unreadable);
+        if n.kind == NodeKind::File {
+            self.files += 1;
+            *self.kinds.entry(classify(Path::new(&n.name))).or_default() += n.size;
+            if self.top.len() < TOP_FILES || self.top.peek().is_some_and(|Reverse((min, _))| n.size > *min) {
+                self.top.push(Reverse((n.size, path.clone())));
+                if self.top.len() > TOP_FILES {
+                    self.top.pop();
+                }
+            }
+        }
+        for c in &n.children {
+            path.push(&c.name);
+            self.add(c, path);
+            path.pop();
         }
     }
+}
 
-    /// Total size of `path` (a file or a directory tree).
-    fn size_of(&mut self, path: &Path) -> u64 {
-        let mut total = 0;
-        let mut stack = vec![path.to_path_buf()];
-        while let Some(p) = stack.pop() {
-            if self.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let Ok(m) = std::fs::symlink_metadata(&p) else {
-                self.unreadable += 1;
-                continue;
-            };
-            if m.file_type().is_symlink() || (m.is_dir() && m.dev() != self.dev) {
-                continue;
-            }
-            if m.is_dir() {
-                total += on_disk(&m);
-                match std::fs::read_dir(&p) {
-                    Ok(rd) => stack.extend(rd.flatten().map(|e| e.path())),
-                    Err(_) => self.unreadable += 1,
-                }
-            } else {
-                let s = on_disk(&m);
-                total += s;
-                self.file(p, s);
-            }
+/// Remove the node at `rel` below `n`; returns the bytes it held.
+fn remove_node(n: &mut Node, rel: &[&OsStr]) -> Option<u64> {
+    let (first, rest) = rel.split_first()?;
+    let i = n.children.iter().position(|c| c.name == *first)?;
+    let freed = if rest.is_empty() { n.children.remove(i).size } else { remove_node(&mut n.children[i], rest)? };
+    n.size -= freed;
+    Some(freed)
+}
+
+impl Tree {
+    pub fn scan(root: &Path, cancel: &AtomicBool) -> Tree {
+        let mut node = Node { name: OsString::new(), size: 0, kind: NodeKind::Dir, unreadable: false, children: Vec::new() };
+        match std::fs::metadata(root) {
+            Ok(m) => read_children(&mut node, root, m.dev(), cancel),
+            Err(_) => node.unreadable = true,
         }
-        total
+        Tree { root: root.to_path_buf(), node, scanned_at: crate::util::now(), cancelled: cancel.load(Ordering::Relaxed) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Statistics for `dir`, or `None` if this scan does not cover it.
+    pub fn analysis(&self, dir: &Path) -> Option<Analysis> {
+        let mut node = &self.node;
+        for part in dir.strip_prefix(&self.root).ok()?.components() {
+            node = node.children.iter().find(|c| c.name == part.as_os_str())?;
+        }
+        if node.kind != NodeKind::Dir {
+            return None;
+        }
+        let mut sum = Summary::default();
+        sum.add(node, &mut dir.to_path_buf());
+        let mut a = Analysis {
+            root: dir.to_path_buf(),
+            total: node.children.iter().map(|c| c.size).sum(),
+            files: sum.files,
+            children: node.children.iter().map(|c| Entry { path: dir.join(&c.name), size: c.size, is_dir: c.kind == NodeKind::Dir }).collect(),
+            top_files: sum.top.into_sorted_vec().into_iter().map(|Reverse((size, path))| Entry { path, size, is_dir: false }).collect(),
+            kinds: sum.kinds,
+            unreadable: sum.unreadable,
+            cancelled: self.cancelled,
+            scanned_at: self.scanned_at,
+        };
+        a.children.sort_by(|x, y| y.size.cmp(&x.size));
+        Some(a)
+    }
+
+    /// Forget a file or folder that no longer exists (e.g. moved to Trash).
+    pub fn remove(&mut self, path: &Path) {
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            let parts: Vec<&OsStr> = rel.components().map(|c| c.as_os_str()).collect();
+            remove_node(&mut self.node, &parts);
+        }
     }
 }
 
 /// Analyze `root`: size of every direct child plus tree-wide statistics.
 pub fn analyze(root: &Path, cancel: &AtomicBool) -> Analysis {
-    let mut a = Analysis { root: root.to_path_buf(), ..Default::default() };
-    let Ok(rm) = std::fs::metadata(root) else {
-        a.unreadable = 1;
-        return a;
-    };
-    let mut w = Walk { dev: rm.dev(), cancel, top: BinaryHeap::new(), kinds: BTreeMap::new(), files: 0, unreadable: 0 };
-    match std::fs::read_dir(root) {
-        Ok(rd) => {
-            for e in rd.flatten() {
-                let path = e.path();
-                let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-                let size = w.size_of(&path);
-                a.total += size;
-                a.children.push(Entry { path, size, is_dir });
-            }
-        }
-        Err(_) => w.unreadable += 1,
-    }
-    a.children.sort_by(|x, y| y.size.cmp(&x.size));
-    a.top_files = w.top.into_sorted_vec().into_iter().map(|Reverse((size, path))| Entry { path, size, is_dir: false }).collect();
-    a.top_files.sort_by(|x, y| y.size.cmp(&x.size));
-    a.kinds = w.kinds;
-    a.files = w.files;
-    a.unreadable = w.unreadable;
-    a.cancelled = cancel.load(Ordering::Relaxed);
-    a
+    Tree::scan(root, cancel).analysis(root).unwrap_or_default()
 }
 
 /// A place where space can be reclaimed.
@@ -238,7 +316,8 @@ pub fn clean_contents(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     for e in rd.flatten() {
         let p = e.path();
-        let size = analyze_one(&p, &never);
+        let dev = std::fs::symlink_metadata(&p).map(|m| m.dev()).unwrap_or(0);
+        let size = walk(&p, OsString::new(), dev, &never).size;
         let ok = match std::fs::symlink_metadata(&p) {
             Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p).is_ok(),
             Ok(_) => std::fs::remove_file(&p).is_ok(),
@@ -251,9 +330,35 @@ pub fn clean_contents(dir: &Path) -> u64 {
     freed
 }
 
-fn analyze_one(p: &Path, cancel: &AtomicBool) -> u64 {
-    let dev = std::fs::symlink_metadata(p).map(|m| m.dev()).unwrap_or(0);
-    Walk { dev, cancel, top: BinaryHeap::new(), kinds: BTreeMap::new(), files: 0, unreadable: 0 }.size_of(p)
+/// Browser-style back/forward history of visited folders.
+#[derive(Debug, Default)]
+pub struct History {
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+}
+
+impl History {
+    /// Record leaving `from` for a new folder; drops the forward trail.
+    pub fn visit(&mut self, from: PathBuf) {
+        self.back.push(from);
+        self.forward.clear();
+    }
+    pub fn back(&mut self, current: PathBuf) -> Option<PathBuf> {
+        let p = self.back.pop()?;
+        self.forward.push(current);
+        Some(p)
+    }
+    pub fn forward(&mut self, current: PathBuf) -> Option<PathBuf> {
+        let p = self.forward.pop()?;
+        self.back.push(current);
+        Some(p)
+    }
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +391,34 @@ mod tests {
         assert!(freed >= 200_000 && std::fs::read_dir(root.join("big")).unwrap().count() == 0);
         assert!(root.join("link").exists(), "link target untouched");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_back_forward() {
+        let mut h = History::default();
+        h.visit("/a".into()); // at /b
+        assert_eq!(h.back("/b".into()), Some("/a".into()));
+        assert_eq!(h.forward("/a".into()), Some("/b".into()));
+        assert!(h.can_back() && !h.can_forward());
+        h.back("/b".into());
+        h.visit("/a".into()); // a new destination forgets /b
+        assert_eq!(h.forward("/c".into()), None);
+    }
+
+    #[test]
+    fn cached_tree_drills_down_and_forgets() {
+        let root = tmp("t");
+        std::fs::create_dir_all(root.join("d/e")).unwrap();
+        std::fs::write(root.join("d/e/f.bin"), vec![1u8; 100_000]).unwrap();
+        let mut t = Tree::scan(&root, &AtomicBool::new(false));
+        std::fs::remove_dir_all(&root).unwrap(); // prove nothing below touches disk
+        let before = t.analysis(&root).unwrap().total;
+        let sub = t.analysis(&root.join("d/e")).unwrap();
+        assert_eq!(sub.top_files[0].path, root.join("d/e/f.bin"));
+        assert!(t.analysis(&root.join("nope")).is_none() && t.analysis(Path::new("/usr")).is_none());
+        t.remove(&root.join("d/e/f.bin"));
+        let after = t.analysis(&root).unwrap();
+        assert!(before - after.total >= 100_000 && after.files == 0);
     }
 
     #[test]
