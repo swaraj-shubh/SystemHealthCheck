@@ -21,6 +21,7 @@ const PAGES: &[(&str, &str, &str, Builder)] = &[
     ("memory", "Memory", "media-flash-symbolic", pages::memory::build),
     ("gpu", "GPU", "video-display-symbolic", pages::gpu::build),
     ("storage", "Storage", "drive-harddisk-solidstate-symbolic", pages::storage::build),
+    ("manager", "Storage Manager", "folder-symbolic", pages::manager::build),
     ("thermals", "Thermals", "display-brightness-symbolic", pages::thermals::build),
     ("battery", "Battery", "battery-good-symbolic", pages::battery::build),
     ("processes", "Processes", "view-list-symbolic", pages::processes::build),

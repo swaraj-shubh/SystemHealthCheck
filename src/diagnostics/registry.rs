@@ -451,6 +451,13 @@ pub static REGISTRY: &[CommandSpec] = &[
     base("apt-autoremove", "Remove unneeded packages", "sudo apt autoremove", C::Packages, Step::Run(&["apt-get", "autoremove", "-y"]))
         .desc("Removes automatically installed packages that nothing depends on.").sudo().danger(D::Destructive).timeout(900)
         .warn("The checklist warns: don't run this blindly. Review the list of packages first. Removed packages may include ones you rely on but never marked as manually installed."),
+    // Storage Manager (internal)
+    base("apt-clean", "Clear APT package cache", "sudo apt-get clean (internal: Storage Manager)", C::Storage, Step::Run(&["apt-get", "clean"]))
+        .desc("Deletes downloaded .deb files from /var/cache/apt/archives.").sudo().danger(D::ModifySystem).timeout(120)
+        .warn("Removes cached package files. Nothing installed is affected; packages are re-downloaded if reinstalled.").internal(),
+    base("journal-vacuum", "Trim system journal", "sudo journalctl --vacuum-size=100M (internal: Storage Manager)", C::Storage, Step::Run(&["journalctl", "--vacuum-size=100M"]))
+        .desc("Deletes the oldest journald logs until at most 100 MiB remain.").sudo().danger(D::ModifySystem).timeout(120)
+        .warn("Old system logs beyond the newest 100 MiB are permanently deleted.").internal(),
     // Internal helpers
     base("apt-policy", "Package availability", "apt-cache policy <packages> (internal: dependency page)", C::Packages,
         Step::Run(&["apt-cache", "policy", "smartmontools", "nvme-cli", "lm-sensors", "mesa-utils", "upower", "linux-cpupower", "sysbench", "stress-ng", "htop", "lshw", "dmidecode", "hdparm", "pciutils", "usbutils", "iw", "network-manager"]))
